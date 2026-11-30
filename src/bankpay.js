@@ -113,3 +113,23 @@ export function bankSheets(records) {
     sheets: [{ name: "Bank ödənişləri", rows, widths: [17, 13, 13, 13, 14, 8, 46, 12, 13, 31, 14, 13], freeze: [0, 1], filter: true, headerHeight: 30 }],
   };
 }
+
+// Səhifənin içində: daxil olmuş şirkətin adı (portalın xif-docs/company sorğusu)
+export function pageFetchCompany(api) {
+  return (async () => {
+    try {
+      const st = JSON.parse(localStorage.getItem("__store__") || "{}");
+      if (!st.localToken) return "";
+      const r = await fetch(api.replace(/dictionaries\/report$/, "xif-docs/company"), { headers: { Authorization: "Bearer " + st.localToken, lang: "az", requestSource: "ECustoms" } });
+      const j = await r.json();
+      return (j && j.data && j.data.companyName) || "";
+    } catch (_) { return ""; }
+  })();
+}
+// '"GLASS HOME" MƏHDUD MƏSULİYYƏTLİ CƏMİYYƏTİ' -> 'GLASS HOME MMC'
+export function shortCompany(s) {
+  let n = String(s || "").replace(/["“”«»']/g, " ").replace(/\s+/g, " ").trim();
+  const forms = [[/MƏHDUD MƏSULİYYƏTLİ CƏMİYYƏTİ/i, "MMC"], [/AÇIQ SƏHMDAR CƏMİYYƏTİ/i, "ASC"], [/QAPALI SƏHMDAR CƏMİYYƏTİ/i, "QSC"], [/SƏHMDAR CƏMİYYƏTİ/i, "SC"]];
+  for (const [re, ab] of forms) if (re.test(n)) { n = (n.replace(re, " ").replace(/\s+/g, " ").trim() + " " + ab).trim(); break; }
+  return n.replace(/[\\/:*?<>|]/g, " ").replace(/\s+/g, " ").trim();
+}

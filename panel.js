@@ -5,7 +5,7 @@ import { buildSheets } from "./src/report.js";
 import { buildXlsx } from "./src/xlsx.js";
 import { readAdoc, mergePdfs, isoDate, cleanName } from "./src/adoc.js";
 import { getFile, putFile, delFile } from "./src/idb.js";
-import { BP_API, BP_ORDER, yearChunks, halve, pageFetchReport, parseBankXml, bankSheets } from "./src/bankpay.js";
+import { BP_API, BP_ORDER, yearChunks, halve, pageFetchReport, pageFetchCompany, shortCompany, parseBankXml, bankSheets } from "./src/bankpay.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL("lib/pdf.worker.min.mjs");
 
@@ -501,7 +501,9 @@ async function runBank() {
       log(`${dmy(a)}–${dmy(b)}: ${xml.length} qeyd`);
     }
     if (stopFlag) { status("Dayandırıldı."); return; }
-    const nm = `Bank ödənişləri ${dmy(cfg.bp_from)}-${dmy(cfg.bp_to)}`;
+    let firm = "";
+    try { const [cr] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: "MAIN", func: pageFetchCompany, args: [BP_API] }); firm = shortCompany(cr && cr.result); } catch (_) {}
+    const nm = `${firm ? firm + " " : ""}Bank ödənişləri ${dmy(cfg.bp_from)}-${dmy(cfg.bp_to)}`;
     if (!records.length) { log("Seçilmiş aralıqda ödəniş tapılmadı."); status("Bitdi."); return; }
     if (cfg.bp_xlsx) {
       const { count, sheets } = bankSheets(records);
