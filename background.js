@@ -1,16 +1,34 @@
 import { putFile } from "./src/idb.js";
 
-// Proqram (desktop) rejimi: extension qovluğunda desktop.flag varsa, panel yan panel əvəzinə ayrıca proqram pəncərəsində açılır
-async function isDesktop() { try { return (await fetch(chrome.runtime.getURL("desktop.flag"))).ok; } catch (_) { return false; } }
+// Panel yan panel əvəzinə ayrıca üzən pəncərədə açılır: səhifəni daraltmır, saytın üstündə durur.
+// Yer və ölçü yadda saxlanır; ilk dəfə cari pəncərənin sağ tərəfində açılır.
 async function openPanelWindow() {
   const url = chrome.runtime.getURL("panel.html");
   const all = await chrome.windows.getAll({ populate: true });
   const ex = all.find((w) => (w.tabs || []).some((t) => (t.url || "").startsWith(url)));
-  if (ex) { await chrome.windows.update(ex.id, { focused: true }); return; }
-  await chrome.windows.create({ url, type: "popup", width: 470, height: 880, left: 20, top: 20 });
+  if (ex) { await chrome.windows.update(ex.id, { focused: true, drawAttention: true }); return; }
+  const { panelBounds } = await chrome.storage.local.get("panelBounds");
+  let pos = { width: 440, height: 860, left: 20, top: 20 };
+  if (panelBounds && panelBounds.width > 200) pos = panelBounds;
+  else {
+    try {
+      const w = await chrome.windows.getLastFocused();
+      if (w && w.width) pos = { width: 440, height: Math.max(600, (w.height || 860) - 40), left: Math.max(0, (w.left || 0) + (w.width || 1000) - 460), top: (w.top || 0) + 20 };
+    } catch (_) {}
+  }
+  await chrome.windows.create({ url, type: "popup", ...pos });
 }
-isDesktop().then((d) => chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: !d }).catch(() => {}));
-chrome.action.onClicked.addListener(async () => { if (await isDesktop()) openPanelWindow(); });
+chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
+chrome.action.onClicked.addListener(() => openPanelWindow());
+chrome.windows.onBoundsChanged.addListener(async (w) => {
+  try {
+    const full = await chrome.windows.get(w.id, { populate: true });
+    if (full.type === "popup" && (full.tabs || []).some((t) => (t.url || "").startsWith(chrome.runtime.getURL("panel.html"))) && full.state === "normal")
+      await chrome.storage.local.set({ panelBounds: { left: full.left, top: full.top, width: full.width, height: full.height } });
+  } catch (_) {}
+});
+// Proqram (desktop) rejimində başlanğıcda panel özü açılır
+async function isDesktop() { try { return (await fetch(chrome.runtime.getURL("desktop.flag"))).ok; } catch (_) { return false; } }
 chrome.runtime.onStartup.addListener(async () => { if (await isDesktop()) openPanelWindow(); });
 chrome.runtime.onInstalled.addListener(async () => { if (await isDesktop()) openPanelWindow(); });
 
