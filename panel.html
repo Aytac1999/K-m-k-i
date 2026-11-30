@@ -64,6 +64,17 @@
   <button id="start" class="primary">Başla</button>
   <button id="stop" disabled>Dayandır</button>
 </div>
+<section id="bpBox">
+  <h2>Bank ödənişləri hesabatı</h2>
+  <div class="mute" style="margin:0 0 2px">İdxal-ixrac etdiyim malların bank üzərindən ödənişləri. Aralıq limitsizdir, illərə bölünüb tək fayla birləşdirilir.</div>
+  <div class="row"><label>-dən <input type="text" id="bp_from" placeholder="gg.aa.iiii" maxlength="10" inputmode="numeric" size="10"></label><label>-dək <input type="text" id="bp_to" placeholder="gg.aa.iiii" maxlength="10" inputmode="numeric" size="10"></label></div>
+  <div class="inline">
+    <label class="chk"><input type="checkbox" id="bp_xlsx" checked> Excel</label>
+    <label class="chk"><input type="checkbox" id="bp_pdf" checked> PDF</label>
+  </div>
+  <div class="row"><button id="bpStart" class="primary">Hesabat al</button></div>
+</section>
+
 <div class="row small">
   <button id="check">Saytı yoxla</button>
   <button id="diag">Diaqnostika</button>

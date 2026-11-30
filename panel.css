@@ -32,6 +32,7 @@ button:active:not(:disabled) { transform: translateY(1px); }
 button.primary { flex: 1; color: #fff; border: 0; }
 #pick { background: linear-gradient(135deg, #f59e0b, #fbbf24); color: #451a03; }
 #start { background: linear-gradient(135deg, #dc2626, #f97316); font-size: 13px; padding: 7px; }
+#bpStart { background: linear-gradient(135deg, #b91c1c, #f59e0b); padding: 6px; }
 #stop { background: var(--card); color: var(--red); border-color: var(--red); }
 #stop:not(:disabled):hover { background: var(--red); color: #fff; }
 button:disabled { opacity: .45; cursor: default; }

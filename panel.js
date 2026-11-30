@@ -5,19 +5,21 @@ import { buildSheets } from "./src/report.js";
 import { buildXlsx } from "./src/xlsx.js";
 import { readAdoc, mergePdfs, isoDate, cleanName } from "./src/adoc.js";
 import { getFile, putFile, delFile } from "./src/idb.js";
+import { BP_API, BP_ORDER, yearChunks, halve, pageFetchReport, parseBankXml, bankSheets } from "./src/bankpay.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL("lib/pdf.worker.min.mjs");
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const IDS = ["from", "to", "k_tam", "k_qisa", "o_adoc", "o_merged", "o_excel", "o_invoys", "o_cmr", "o_diger", "o_musayiet", "o_sub", "ixrac", "folder"];
+const IDS = ["from", "to", "k_tam", "k_qisa", "o_adoc", "o_merged", "o_excel", "o_invoys", "o_cmr", "o_diger", "o_musayiet", "o_sub", "ixrac", "folder", "bp_from", "bp_to", "bp_xlsx", "bp_pdf"];
+const DATE_IDS = ["from", "to", "bp_from", "bp_to"];
 let stopFlag = false;
 
 // ---------- ayarlar ----------
 async function loadSettings() {
   const { cfg } = await chrome.storage.local.get("cfg");
   if (!cfg) return;
-  for (const id of IDS) if (id in cfg) { const e = $(id); if (e.type === "checkbox") e.checked = cfg[id]; else e.value = (id === "from" || id === "to") ? isoToDmy(cfg[id]) : cfg[id]; }
+  for (const id of IDS) if (id in cfg) { const e = $(id); if (e.type === "checkbox") e.checked = cfg[id]; else e.value = DATE_IDS.includes(id) ? isoToDmy(cfg[id]) : cfg[id]; }
 }
 // Tarix xanaları gün.ay.il (gg.aa.iiii) formatındadır; daxildə ISO (iiii-aa-gg) saxlanır
 const isoToDmy = (v) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || ""); return m ? `${m[3]}.${m[2]}.${m[1]}` : (v || ""); };
@@ -27,8 +29,8 @@ const dmyToIso = (v) => {
   const d = +m[1], mo = +m[2], y = +m[3], dt = new Date(Date.UTC(y, mo - 1, d));
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d ? `${m[3]}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}` : "";
 };
-const readCfg = () => Object.fromEntries(IDS.map((id) => [id, $(id).type === "checkbox" ? $(id).checked : (id === "from" || id === "to") ? dmyToIso($(id).value) : $(id).value]));
-["from", "to"].forEach((id) => $(id).addEventListener("input", (ev) => {
+const readCfg = () => Object.fromEntries(IDS.map((id) => [id, $(id).type === "checkbox" ? $(id).checked : DATE_IDS.includes(id) ? dmyToIso($(id).value) : $(id).value]));
+DATE_IDS.forEach((id) => $(id).addEventListener("input", (ev) => {
   if (ev.inputType && ev.inputType.startsWith("delete")) return;
   const d = $(id).value.replace(/\D/g, "").slice(0, 8);
   $(id).value = d.length > 4 ? `${d.slice(0, 2)}.${d.slice(2, 4)}.${d.slice(4)}` : d.length > 2 ? `${d.slice(0, 2)}.${d.slice(2)}` : d;
@@ -448,6 +450,74 @@ async function run() {
 }
 
 $("start").onclick = run;
+
+// ---------- Bank ödənişləri hesabatı (e.customs.gov.az → İdxal/ixrac hesabatları, növ 5) ----------
+async function bankTab() {
+  const tabs = await chrome.tabs.query({ url: "https://e.customs.gov.az/*" });
+  let win = null;
+  try { win = await chrome.windows.getCurrent(); } catch (_) {}
+  const rank = (t) => (win && t.windowId === win.id ? 0 : 2) + (t.active ? 0 : 1);
+  return [...tabs].sort((x, y) => rank(x) - rank(y))[0];
+}
+async function bpFetch(tab, exportType, a, b) {
+  const [res] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: "MAIN", func: pageFetchReport, args: [BP_API, BP_ORDER, exportType, a, b] });
+  const r = res && res.result;
+  if (!r) throw new Error("səhifədən cavab gəlmədi");
+  if (r.error === "nologin") throw new Error("Portala giriş tapılmadı. e.customs.gov.az-a ASAN imza ilə daxil olun.");
+  if (r.status === 401) throw new Error("Portal sessiyası bitib (401). Portal səhifəsini F5 ilə yeniləyin və yenidən cəhd edin.");
+  if (r.error) { const e = new Error(`portal ${r.status || ""}: ${r.error}`); e.status = r.status; throw e; }
+  return unb64(r.b64);
+}
+async function runBank() {
+  if (!licensed) return alert("İcazə yoxdur: aktivləşdirmə kodu lazımdır.");
+  const cfg = readCfg();
+  if (!cfg.bp_from || !cfg.bp_to) return alert("Bank hesabatı üçün tarixləri gün.ay.il formatında yazın (məs. 01.01.2018).");
+  if (cfg.bp_from > cfg.bp_to) return alert("Başlanğıc tarixi sonuncudan böyükdür.");
+  if (!cfg.bp_xlsx && !cfg.bp_pdf) return alert("Excel və ya PDF seçin.");
+  if (!(await ensureFolderAccess())) return alert("Seçilmiş qovluğa yazmaq icazəsi verilmədi.");
+  const tab = await bankTab();
+  if (!tab) return alert("e.customs.gov.az açıq deyil. Portala daxil olun və yenidən cəhd edin.");
+  stopFlag = false; $("bpStart").disabled = true; $("start").disabled = true; $("stop").disabled = false; $("log").textContent = "";
+  const records = [], pdfs = [];
+  try {
+    const queue = yearChunks(cfg.bp_from, cfg.bp_to);
+    log(`Bank ödənişləri: ${dmy(cfg.bp_from)} – ${dmy(cfg.bp_to)}, ${queue.length} hissə.`);
+    $("bar").hidden = false; $("bar").max = queue.length; $("bar").value = 0;
+    let done = 0;
+    while (queue.length && !stopFlag) {
+      const [a, b] = queue.shift();
+      status(`Hesabat: ${dmy(a)} – ${dmy(b)}`);
+      let xml;
+      try { xml = parseBankXml(await bpFetch(tab, "xml", a, b)); }
+      catch (e) {
+        const h = e.status === 400 && halve(a, b);
+        if (h) { log(`${dmy(a)}–${dmy(b)}: portal qəbul etmədi, ikiyə bölünür`); queue.unshift(...h); $("bar").max++; continue; }
+        throw e;
+      }
+      $("bar").value = ++done;
+      if (!xml.length) { log(`${dmy(a)}–${dmy(b)}: ödəniş yoxdur`); continue; }
+      records.push(...xml);
+      if (cfg.bp_pdf) pdfs.push(await bpFetch(tab, "pdf", a, b));
+      log(`${dmy(a)}–${dmy(b)}: ${xml.length} qeyd`);
+    }
+    if (stopFlag) { status("Dayandırıldı."); return; }
+    const nm = `Bank ödənişləri ${dmy(cfg.bp_from)}-${dmy(cfg.bp_to)}`;
+    if (!records.length) { log("Seçilmiş aralıqda ödəniş tapılmadı."); status("Bitdi."); return; }
+    if (cfg.bp_xlsx) {
+      const { count, sheets } = bankSheets(records);
+      await save(await buildXlsx(JSZip, sheets), nm + ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      log(`Excel: ${count} ödəniş (təkrarlar silindi: ${records.length - count}).`);
+    }
+    if (cfg.bp_pdf && pdfs.length) {
+      const m = await mergePdfs(PDFLib, pdfs);
+      await save(m.bytes, nm + ".pdf", "application/pdf");
+      log(`PDF: ${pdfs.length} hissə → ${m.pages} səhifə.`);
+    }
+    status("Bitdi.");
+  } catch (e) { status("Xəta"); log(e.message); }
+  finally { $("bpStart").disabled = !licensed; $("start").disabled = !licensed; $("stop").disabled = true; }
+}
+$("bpStart").onclick = runBank;
 $("stop").onclick = () => { stopFlag = true; status("Dayandırılır…"); };
 $("check").onclick = async () => {
   try { const r = await drive("ping"); log(`Sayt tapıldı (${r.host}). Siyahıda ${r.list} sətir. Addım bölməsi: ${r.hasStep1 ? "bəli" : "yox"}.`); } catch (e) { log("Yoxlama: " + e.message); }
@@ -568,7 +638,7 @@ function qerar(j, kod) {
   const head = (extra) => { $("myid").innerHTML = `v${ver}<br>kod ${kod}${extra ? " · " + extra : ""}`; };
   head();
   const lock = (be, text) => {
-    licensed = !be; $("start").disabled = be;
+    licensed = !be; $("start").disabled = be; $("bpStart").disabled = be;
     $("lock").style.display = be ? "block" : "none";
     $("lockMsg").textContent = be ? text : ""; $("lockId").textContent = be ? kod : "";
     const n = $("icazeMsg"); n.style.display = !be && text ? "block" : "none"; n.textContent = !be && text ? text : "";
