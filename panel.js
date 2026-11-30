@@ -490,6 +490,8 @@ async function runBank() {
       let xml;
       try { xml = parseBankXml(await bpFetch(tab, "xml", a, b)); }
       catch (e) {
+        // 041 «məlumat tapılmadı» boş aralıqdır (rədd deyil): keçilir
+        if (e.status === 400 && /"code":"041"|məlumat tapılmadı/i.test(e.message)) { $("bar").value = ++done; log(`${dmy(a)}–${dmy(b)}: ödəniş yoxdur`); continue; }
         const h = e.status === 400 && halve(a, b);
         if (h) { log(`${dmy(a)}–${dmy(b)}: portal qəbul etmədi, ikiyə bölünür`); queue.unshift(...h); $("bar").max++; continue; }
         throw e;
