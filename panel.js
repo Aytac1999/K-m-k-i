@@ -88,7 +88,28 @@ async function portalTab() {
   const rank = (t) => (win && t.windowId === win.id ? 0 : 2) + (t.active ? 0 : 1);
   return [...tabs].sort((x, y) => rank(x) - rank(y))[0];
 }
+const sleepMs = (ms) => new Promise((ok) => setTimeout(ok, ms));
+// İnternet kəsilibsə bərpa olunana qədər gözləyir (iş dayanmır)
+async function waitOnline() {
+  if (navigator.onLine !== false) return;
+  log("İnternet kəsilib — bərpa gözlənilir…"); status("İnternet kəsilib, gözlənilir…");
+  while (navigator.onLine === false) { if (stopFlag) throw new Error("dayandırıldı"); await sleepMs(2000); }
+  log("İnternet bərpa olundu, davam edilir."); await sleepMs(2500);
+}
+// Addımı xətada 3 dəfəyə qədər təkrar edir: internet gözlənilir, portal siyahısı yenidən açılır (donmuş/çökmüş səhifə də düzəlir)
+async function withRetry(label, fn) {
+  for (let t = 1; ; t++) {
+    try { await waitOnline(); return await fn(); }
+    catch (e) {
+      if (stopFlag || /dayandırıldı/.test(e.message) || t >= 3) throw e;
+      log(`${label}: xəta (${e.message}) — təkrar cəhd ${t + 1}/3`);
+      await waitOnline(); await sleepMs(3000);
+      try { await gotoList(); } catch (_) { await sleepMs(5000); }
+    }
+  }
+}
 async function drive(cmd, args = {}) {
+  await waitOnline();
   const tab = await portalTab();
   if (!tab) throw new Error("Gömrük saytı açıq deyil (e.customs.gov.az).");
   const send = () => new Promise((res) => chrome.tabs.sendMessage(tab.id, { target: "driver", cmd, args }, (x) => res(x ?? { error: chrome.runtime.lastError?.message || "cavab yoxdur" })));
@@ -208,6 +229,11 @@ async function run() {
   if (!needAdoc && !extras.length) return alert("Nə yüklənəcəyini seçin.");
   stopFlag = false; $("start").disabled = true; $("stop").disabled = false; $("log").textContent = "";
   if (cfg.from > cfg.to) return alert("Başlanğıc tarixi sonuncudan böyükdür.");
+  // Yarımçıq qalan işi davam etdirmək: eyni parametrlərlə əvvəlki iş bitməyibsə, artıq yüklənənlər keçilir
+  const sig = JSON.stringify([cfg.from, cfg.to, cfg.ixrac || "", cfg.k_tam, cfg.k_qisa, cfg.o_adoc, cfg.o_merged, cfg.o_excel, extras]);
+  const { runmark } = await chrome.storage.local.get("runmark");
+  const resume = !!(runmark && runmark.sig === sig && Date.now() - runmark.ts < 3 * 864e5);
+  if (!resume) await chrome.storage.local.set({ runmark: { sig, ts: Date.now() } });
   const filtOf = {}; // gb -> həmin GB-nin tapıldığı filtr
   const pageOf = {}; // gb -> siyahıda olduğu səhifə nömrəsi
   // Canlı siyahıda ardıcıl Page$N postback-ləri ilə n-ci səhifəyə keçir (səhifənin öz dünyasında)
@@ -329,6 +355,7 @@ async function run() {
     const nr = rows.filter((r) => r.status && !/Mal buraxıl/i.test(r.status));
     if (nr.length) log(`Qeyd: buraxılmamış GB-lər də götürüldü (${nr.length}): ` + nr.map((r) => `${r.gb} (${r.status.replace(/\s+/g, " ")})`).join(" | "));
     log(`Tapıldı: ${rows.length} bəyannamə.`);
+    if (resume) log("Əvvəlki yarımçıq iş davam etdirilir: artıq yüklənənlər keçiləcək.");
     if (!rows.length) throw new Error("Seçilmiş aralıqda bəyannamə tapılmadı.");
     rows.forEach((r) => { release[r.gb] = r.op; statusOf[r.gb] = r.status || ""; });
     const total = rows.length * ((needAdoc ? 1 : 0) + (extras.length ? 1 : 0));
@@ -349,18 +376,31 @@ async function run() {
       status(`.adoc: ${r.gb} (${++done}/${total})`); $("bar").value = done;
       const iso = isoDate(r.created);
       try {
-        await ensureRow(r.gb);
-        const f = await getFile2("fetchSignIcon", { gb: r.gb }, "clickSignIcon", { gb: r.gb }, `${iso}_${r.gb}`);
-        const parts = await readAdoc(JSZip, f.bytes);
-        const files = [];
-        for (const p of parts) files.push({ n: p.n, pages: await pdfPages(pdfjs, p.bytes) });
-        let parsed = null;
-        try { parsed = parseDeclaration(files, r.gb); comp[r.gb] = parsed.H.gonderen || ""; } catch (e) { if (cfg.o_excel) throw e; }
-        if (!ixOk(r)) { ixSkip.add(r.gb); log(`${r.gb}: ixracatçı uyğun deyil (${comp[r.gb] || "oxunmadı"}) — keçildi`); continue; }
+        if (resume) {
+          const c = await getFile("cp:" + r.gb);
+          if (c && c.sig === sig) {
+            comp[r.gb] = c.gonderen || ""; if (c.skip) ixSkip.add(r.gb);
+            if (cfg.o_excel && c.parsed) results.push(c.parsed);
+            log(`${r.gb}: əvvəl yüklənib — keçildi`); continue;
+          }
+        }
+        const got = await withRetry(r.gb, async () => {
+          await ensureRow(r.gb);
+          const f = await getFile2("fetchSignIcon", { gb: r.gb }, "clickSignIcon", { gb: r.gb }, `${iso}_${r.gb}`);
+          const parts = await readAdoc(JSZip, f.bytes);
+          const files = [];
+          for (const p of parts) files.push({ n: p.n, pages: await pdfPages(pdfjs, p.bytes) });
+          let parsed = null;
+          try { parsed = parseDeclaration(files, r.gb); comp[r.gb] = parsed.H.gonderen || ""; } catch (e) { if (cfg.o_excel) throw e; }
+          return { f, parts, parsed };
+        });
+        const { f, parts, parsed } = got;
+        if (!ixOk(r)) { ixSkip.add(r.gb); log(`${r.gb}: ixracatçı uyğun deyil (${comp[r.gb] || "oxunmadı"}) — keçildi`); await putFile("cp:" + r.gb, { sig, gonderen: comp[r.gb] || "", skip: true }); continue; }
         const base = baseName(r);
         if (cfg.o_adoc) await save(f.bytes, `${base}.adoc`, undefined, subOf(r));
         if (cfg.o_merged) { const m = await mergePdfs(PDFLib, parts.map((p) => p.bytes)); await save(m.bytes, `${base}.pdf`, "application/pdf", subOf(r)); log(`${r.gb}: ${parts.length} PDF → ${m.pages} səhifə`); }
         if (cfg.o_excel && parsed) results.push(parsed);
+        await putFile("cp:" + r.gb, { sig, gonderen: comp[r.gb] || "", parsed });
       } catch (e) { log(`XƏTA ${r.gb}: ${e.message}`); }
     }
 
@@ -377,7 +417,12 @@ async function run() {
       if (stopFlag) break;
       status(`Müşayiət: ${r.gb} (${++done}/${total})`); $("bar").value = done;
       if (ixSkip.has(r.gb)) continue;
+      if (resume && (await getFile("cpx:" + r.gb)) === sig) { log(`${r.gb}: sənədlər əvvəl yüklənib — keçildi`); continue; }
+      const dn = new Set(); // bu GB üçün artıq yüklənən sənədlər (təkrar cəhddə yenidən yüklənmir)
+      let gbFail = false, skipped = false;
       try {
+       await withRetry(r.gb, async () => {
+        gbFail = false;
         await ensureRow(r.gb, true);
         if (comp[r.gb] === undefined) {
           try {
@@ -387,7 +432,7 @@ async function run() {
           } catch (e) { comp[r.gb] = ""; log(`${r.gb}: şirkət adı oxunmadı (${e.message})`); }
           await ensureRow(r.gb, true);
         }
-        if (!ixOk(r)) { log(`${r.gb}: ixracatçı uyğun deyil (${comp[r.gb] || "oxunmadı"}) — keçildi`); await gotoList(); continue; }
+        if (!ixOk(r)) { log(`${r.gb}: ixracatçı uyğun deyil (${comp[r.gb] || "oxunmadı"}) — keçildi`); await gotoList(); skipped = true; return; }
         await drive("openGb", { gb: r.gb });
         await waitPage((x) => x.hasStep1);
         const labels = { invoys: "invoys", cmr: "CMR", diger: "digər sənədlər", musayiet: "əlavə sənədlər" };
@@ -395,12 +440,13 @@ async function run() {
           if (!list.length) { log(`${r.gb}: "${labels[ex]}" düyməsi yoxdur`); return; }
           for (const bt of list) {
             if (stopFlag) break;
+            if (dn.has(ex + bt.n)) continue;
             try {
               const f = await getFile2("fetchStep1", { label: ex, n: bt.n, mode }, "clickStep1", { label: ex, n: bt.n, mode }, `${r.gb} ${labels[ex]} ${bt.n}`);
               const ext = sniffExt(f.bytes, f.name || f.disp);
               await save(f.bytes, `${baseName(r)} ${labels[ex]} ${bt.n}${ext}`, undefined, subOf(r));
-              log(`${r.gb}: ${labels[ex]} ${bt.n} yükləndi`);
-            } catch (e) { log(`XƏTA ${r.gb} ${labels[ex]} ${bt.n}: ${e.message}`); }
+              log(`${r.gb}: ${labels[ex]} ${bt.n} yükləndi`); dn.add(ex + bt.n);
+            } catch (e) { log(`XƏTA ${r.gb} ${labels[ex]} ${bt.n}: ${e.message}`); gbFail = true; }
           }
         };
         // a) ümumi səhifə: İnvoys / CMR / Digər sənədlər
@@ -442,10 +488,14 @@ async function run() {
           await grab("musayiet", ad.buttons.filter((b) => b.label === "musayiet"), "addim");
         }
         await gotoList();
+        if (gbFail) throw new Error("bəzi sənədlər yüklənmədi");
+       });
+       if (!stopFlag && !skipped) await putFile("cpx:" + r.gb, sig);
       } catch (e) { log(`XƏTA ${r.gb}: ${e.message}`); try { await gotoList(); } catch (_) {} }
     }
     status(stopFlag ? "Dayandırıldı." : "Bitdi.");
-  } catch (e) { status("Xəta"); log(e.message); }
+    if (!stopFlag) await chrome.storage.local.remove("runmark");
+  } catch (e) { status("Xəta"); log(e.message + " — yenidən başlatsanız, qaldığı yerdən davam edəcək."); }
   $("start").disabled = false; $("stop").disabled = true;
 }
 
